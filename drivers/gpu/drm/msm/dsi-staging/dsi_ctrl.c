@@ -15,6 +15,7 @@
 
 #include <linux/of_device.h>
 #include <linux/err.h>
+#include <linux/math64.h>
 #include <linux/regulator/consumer.h>
 #include <linux/clk.h>
 #include <linux/msm-bus.h>
@@ -2207,12 +2208,48 @@ int dsi_ctrl_timing_db_update(struct dsi_ctrl *dsi_ctrl,
 	 * Add HW recommended delay for dfps feature.
 	 * When prefetch is enabled, MDSS HW works on 2 vsync
 	 * boundaries i.e. mdp_vsync and panel_vsync.
-	 * In the current implementation we are only waiting
-	 * for mdp_vsync. We need to make sure that interface
-	 * flush is after panel_vsync. So, added the recommended
-	 * delays after dfps update.
+	 * Wait for the current active video frame to finish and
+	 * step past VFP + VSYNC before disabling timing double
+	 * buffering so the interface flush latches cleanly.
 	 */
-	usleep_range(2000, 2010);
+	if (!enable &&
+	    dsi_ctrl->host_config.panel_mode == DSI_OP_VIDEO_MODE &&
+	    dsi_ctrl->current_state.vid_engine_state == DSI_CTRL_ENGINE_ON) {
+		struct dsi_mode_info *timing =
+			&dsi_ctrl->host_config.video_timing;
+		u32 v_total = timing->v_sync_width + timing->v_back_porch +
+			      timing->v_front_porch + timing->v_active;
+		u32 v_blank = timing->v_front_porch + timing->v_sync_width;
+		u32 fps = timing->refresh_rate;
+		u32 v_blank_us = 2000;
+		unsigned long ret;
+
+		if (v_total && fps)
+			v_blank_us = max_t(u32, 2000U,
+				(u32)div_u64((u64)(v_blank + 2) *
+					     TICKS_IN_MICRO_SECOND,
+					     (u64)v_total * fps) + 500U);
+
+		dsi_ctrl->hw.ops.clear_interrupt_status(&dsi_ctrl->hw,
+					DSI_VIDEO_MODE_FRAME_DONE);
+		dsi_ctrl_enable_status_interrupt(dsi_ctrl,
+					DSI_SINT_VIDEO_MODE_FRAME_DONE, NULL);
+		reinit_completion(&dsi_ctrl->irq_info.vid_frame_done);
+		ret = wait_for_completion_timeout(
+				&dsi_ctrl->irq_info.vid_frame_done,
+				msecs_to_jiffies(DSI_CTRL_TX_TO_MS));
+		dsi_ctrl_disable_status_interrupt(dsi_ctrl,
+					DSI_SINT_VIDEO_MODE_FRAME_DONE);
+		if (!ret)
+			pr_debug("wait for video done timed out\n");
+
+		if (v_blank_us < 20000U)
+			usleep_range(v_blank_us, v_blank_us + 200U);
+		else
+			msleep(DIV_ROUND_UP(v_blank_us, 1000U));
+	} else {
+		usleep_range(2000, 2010);
+	}
 
 	dsi_ctrl->hw.ops.set_timing_db(&dsi_ctrl->hw, enable);
 
