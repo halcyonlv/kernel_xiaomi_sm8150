@@ -32,6 +32,7 @@
 #include <linux/slab.h>
 #include <linux/compat.h>
 #include <linux/delay.h>
+#include <linux/jiffies.h>
 #include <linux/uaccess.h>
 #include <linux/ktime.h>
 #include <linux/interrupt.h>
@@ -548,6 +549,23 @@ static long gf_compat_ioctl(struct file *filp, unsigned int cmd,
 static irqreturn_t gf_irq(int irq, void *handle)
 {
 	struct gf_dev *gf_dev = &gf;
+	static unsigned long last_irq_jiffies;
+	static unsigned int rapid_irq_count;
+
+	if (time_before(jiffies, last_irq_jiffies + msecs_to_jiffies(250))) {
+		if (rapid_irq_count < 100)
+			rapid_irq_count++;
+	} else {
+		rapid_irq_count = 0;
+	}
+
+	if (rapid_irq_count > 10) {
+		pr_warn_ratelimited("gf_irq: IRQ storm detected, throttling\n");
+		msleep(200);
+		last_irq_jiffies = jiffies;
+		return IRQ_HANDLED;
+	}
+	last_irq_jiffies = jiffies;
 #if defined(GF_NETLINK_ENABLE)
 	char temp[4] = { 0x0 };
 	uint32_t key_input = 0;
